@@ -99,8 +99,8 @@ app.post("/api/register", wrap(async (req, res) => {
   if (r.n >= 5) return res.status(429).json({ error: "Слишком много регистраций, попробуйте позже" });
   const name = text(req.body.name, 100), login = text(req.body.login, 50), pw = String(req.body.password ?? "");
   if (name.length < 2) return bad(res, "Укажите имя");
-  if (!/^[\p{L}\p{N}_.-]{3,50}$/u.test(login)) return bad(res, "Логин: 3–50 символов (буквы, цифры, точка, дефис, подчёркивание)");
-  if (pw.length < 6) return bad(res, "Пароль не короче 6 символов");
+  if (!/^\S{2,50}$/.test(login)) return bad(res, "Логин: от 2 до 50 символов, без пробелов (можно почту)");
+  if (!pw) return bad(res, "Введите пароль");
   try {
     const ins = await q("INSERT INTO users (name, login, password_hash, role) VALUES (?,?,?,'user')", [name, login, await bcrypt.hash(pw, 10)]);
     r.n++; regs.set(req.ip, r);
@@ -332,7 +332,7 @@ app.get("/api/users", auth("admin"), wrap(async (req, res) => res.json(await q(
 app.post("/api/users", auth("admin"), wrap(async (req, res) => {
   const b = req.body;
   if (!userOk(b) || !text(b.login, 50)) return bad(res, "Заполните имя, логин и роль (для преподавателя выберите профиль)");
-  if (String(b.password ?? "").length < 6) return bad(res, "Пароль не короче 6 символов");
+  if (!String(b.password ?? "")) return bad(res, "Введите пароль");
   await q("INSERT INTO users (name, login, password_hash, role, teacher_id) VALUES (?,?,?,?,?)",
     [text(b.name, 100), text(b.login, 50), await bcrypt.hash(b.password, 10), b.role, b.role === "teacher" ? b.teacher_id : null]);
   await log(req, "user+", text(b.login, 50)); res.json({ ok: true });
@@ -343,7 +343,6 @@ app.put("/api/users/:id", auth("admin"), wrap(async (req, res) => {
   if (b.role !== "admin" && (await onlyAdmin(req.params.id))) return bad(res, "Нельзя убрать права у последнего администратора");
   await q("UPDATE users SET name=?, role=?, teacher_id=? WHERE id=?", [text(b.name, 100), b.role, b.role === "teacher" ? b.teacher_id : null, req.params.id]);
   if (b.password) {
-    if (String(b.password).length < 6) return bad(res, "Пароль не короче 6 символов");
     await q("UPDATE users SET password_hash=? WHERE id=?", [await bcrypt.hash(b.password, 10), req.params.id]);
   }
   await log(req, "user~", "id " + req.params.id); res.json({ ok: true });
@@ -357,7 +356,7 @@ app.delete("/api/users/:id", auth("admin"), wrap(async (req, res) => {
 app.post("/api/password", auth(), wrap(async (req, res) => {
   const [u] = await q("SELECT password_hash FROM users WHERE id=?", [req.session.user.id]);
   if (!(await bcrypt.compare(String(req.body.old ?? ""), u.password_hash))) return bad(res, "Старый пароль неверный");
-  if (String(req.body.new ?? "").length < 6) return bad(res, "Новый пароль не короче 6 символов");
+  if (!String(req.body.new ?? "")) return bad(res, "Введите новый пароль");
   await q("UPDATE users SET password_hash=? WHERE id=?", [await bcrypt.hash(req.body.new, 10), req.session.user.id]);
   await log(req, "password", "смена пароля"); res.json({ ok: true });
 }));

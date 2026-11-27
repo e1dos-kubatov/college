@@ -4,7 +4,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const money = (n) => (n == null ? "—" : Number(n).toLocaleString("ru-RU"));
 const opts = (list, sel, label = (x) => x.name) =>
   list.map((x) => `<option value="${x.id}" ${String(x.id) === String(sel) ? "selected" : ""}>${esc(label(x))}</option>`).join("");
-const sopts = (list, sel) => list.map((s) => `<option ${s === sel ? "selected" : ""}>${esc(s)}</option>`).join("");
+const sopts = (list, sel) => list.map((s) => `<option value="${esc(s)}" ${s === sel ? "selected" : ""}>${esc(s)}</option>`).join("");
 
 const STATUSES = ["в эксплуатации", "на складе", "на ремонте", "неисправно", "списано"];
 const REPAIR = ["новая", "принята", "в работе", "ожидает запчасти", "выполнена", "отклонена"];
@@ -91,8 +91,8 @@ function openAuth(reason = "", tab = "login") {
       <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="login">Вход</button><button type="button" role="tab" data-tab="register">Регистрация</button></div>
       <form id="authForm">
         <label data-reg>Ваше имя<input name="name" autocomplete="name"></label>
-        <label>Логин<input name="login" autocomplete="username" required></label>
-        <label>Пароль<input name="password" type="password" minlength="6" required></label>
+        <label>Логин или почта<input name="login" autocomplete="username" required></label>
+        <label>Пароль<input name="password" type="password" required></label>
         <p class="error" role="alert"></p>
         <button class="primary" id="authSubmit"></button>
       </form>`;
@@ -137,21 +137,26 @@ const PAGES = [
   { id: "rooms", label: "Кабинеты", run: pageRooms },
   { id: "teachers", label: "Преподаватели", run: pageTeachers },
   { id: "repairs", label: "Ремонт", run: pageRepairs },
+  { id: "map", label: "Схема корпусов", group: "more", run: pageMap },
+  { id: "about", label: "О системе", group: "more", run: pageAbout },
+  { id: "faq", label: "Вопросы и ответы", group: "more", run: pageFaq },
   { id: "profile", label: "Профиль", roles: ["admin", "technician", "teacher", "user"], hide: true, run: pageProfile },
-  { id: "reports", label: "Отчёты", roles: MGR, group: 1, run: pageReports },
-  { id: "inventory", label: "Инвентаризация", roles: MGR, group: 1, run: pageInventory },
-  { id: "writeoffs", label: "Списание", roles: MGR, group: 1, run: pageWriteoffs },
-  { id: "users", label: "Пользователи", roles: MGR, group: 1, run: pageUsers },
-  { id: "log", label: "Журнал действий", roles: MGR, group: 1, run: pageLog },
+  { id: "reports", label: "Отчёты", roles: MGR, group: "manage", run: pageReports },
+  { id: "inventory", label: "Инвентаризация", roles: MGR, group: "manage", run: pageInventory },
+  { id: "writeoffs", label: "Списание", roles: MGR, group: "manage", run: pageWriteoffs },
+  { id: "users", label: "Пользователи", roles: MGR, group: "manage", run: pageUsers },
+  { id: "log", label: "Журнал действий", roles: MGR, group: "manage", run: pageLog },
 ];
 const canSee = (p) => !p.roles || (user && p.roles.includes(user.role));
 
 function renderChrome() {
   const vis = PAGES.filter((p) => !p.hide && canSee(p));
   const link = (p) => `<a href="#/${p.id}" data-id="${p.id}">${p.label}</a>`;
-  const mgr = vis.filter((p) => p.group);
-  $("#nav").innerHTML = vis.filter((p) => !p.group).map(link).join("") +
-    (mgr.length ? `<details class="menu"><summary>Управление</summary><div class="menu-pop">${mgr.map(link).join("")}</div></details>` : "");
+  const grp = (g, label) => {
+    const l = vis.filter((p) => p.group === g);
+    return l.length ? `<details class="menu"><summary>${label}</summary><div class="menu-pop">${l.map(link).join("")}</div></details>` : "";
+  };
+  $("#nav").innerHTML = vis.filter((p) => !p.group).map(link).join("") + grp("more", "Ещё") + grp("manage", "Управление");
   $("#authBox").innerHTML = user
     ? `<details class="menu right"><summary class="me"><span class="avatar-s">${esc(user.name.slice(0, 1))}</span><span class="me-name">${esc(user.name)}</span></summary>
         <div class="menu-pop"><p class="who"><b>${esc(user.name)}</b><small>${ROLE[user.role]}</small></p><a href="#/profile">Профиль и мои заявки</a><button data-act="logout">Выйти</button></div></details>`
@@ -199,7 +204,7 @@ document.addEventListener("click", async (e) => {
   if (act === "pwd") {
     const v = await ask("Смена пароля", [
       { name: "old", label: "Старый пароль", type: "password", req: 1 },
-      { name: "new", label: "Новый пароль (не короче 6 символов)", type: "password", req: 1 },
+      { name: "new", label: "Новый пароль", type: "password", req: 1 },
     ]);
     if (v) { await api("/password", "POST", v); toast("Пароль изменён"); }
   }
@@ -493,6 +498,48 @@ async function pageRepairs() {
   load();
 }
 
+// ===== схема корпусов, о системе, вопросы =====
+async function pageMap() {
+  await refreshRef();
+  const by = {};
+  ref.rooms.forEach((r) => ((by[r.building || "Без корпуса"] ||= {})[r.floor] ||= []).push(r));
+  main.innerHTML = `<h1>Схема корпусов</h1><p class="sub">Все кабинеты по корпусам и этажам. Нажмите на кабинет, чтобы увидеть его имущество.</p>` +
+    Object.entries(by).map(([b, floors]) => `<section class="building"><h2>${esc(b)}</h2>${Object.keys(floors).sort((x, y) => y - x).map((f) => `<div class="floor"><div class="floor-no">этаж ${esc(f)}</div>
+      <div class="floor-rooms">${floors[f].map((r) => `<a class="room-chip" href="#/assets?room=${r.id}"><b>${esc(r.number)}</b><span>${esc(r.name)}</span><small>${r.assets} ед.</small></a>`).join("")}</div></div>`).join("")}</section>`).join("");
+}
+
+function pageAbout() {
+  main.innerHTML = `<h1>О системе</h1><p class="sub">Единый каталог имущества колледжа: что где стоит, кто отвечает и что сейчас в ремонте.</p>
+    <div class="sec-h"><h2>Как это работает</h2></div>
+    <ol class="steps">
+      <li><h3>Найдите</h3><p>Введите название или инвентарный номер на главной странице или откройте каталог и отфильтруйте его по категории и кабинету.</p></li>
+      <li><h3>Узнайте</h3><p>В карточке вещи видны кабинет, ответственный, статус и история перемещений.</p></li>
+      <li><h3>Сообщите</h3><p>Если что-то сломалось, зарегистрируйтесь и отправьте заявку. Техник увидит её и сообщит о ходе ремонта.</p></li>
+    </ol>
+    <div class="sec-h"><h2>Кто что может</h2></div>
+    <div class="scroll"><table><thead><tr><th>Роль</th><th>Возможности</th></tr></thead><tbody>
+      <tr><td>Гость</td><td>Смотреть каталог, кабинеты и очередь ремонта.</td></tr>
+      <tr><td>Пользователь</td><td>Всё, что гость, и отправка заявок о поломках.</td></tr>
+      <tr><td>Преподаватель</td><td>Видит телефоны и стоимость имущества.</td></tr>
+      <tr><td>Технический специалист</td><td>Принимает заявки и меняет их статусы.</td></tr>
+      <tr><td>Администратор</td><td>Управляет имуществом, кабинетами, пользователями, инвентаризацией и списанием.</td></tr>
+    </tbody></table></div>
+    <section class="cta"><div><h2>Заметили поломку?</h2><p>Создайте аккаунт или войдите и отправьте заявку. Техник увидит её сразу.</p></div>
+      <button data-act="report">Сообщить о неисправности</button></section>`;
+}
+
+function pageFaq() {
+  const items = [
+    ["Нужно ли входить, чтобы посмотреть каталог?", "Нет. Каталог, кабинеты и очередь ремонта открыты всем. Вход нужен только для действий, например чтобы отправить заявку."],
+    ["Как зарегистрироваться?", "Нажмите «Регистрация» вверху страницы, введите имя, логин (подойдёт и электронная почта) и любой пароль."],
+    ["Как сообщить о неисправности?", "Откройте вещь в каталоге и нажмите «Сообщить о поломке» либо воспользуйтесь кнопкой на главной странице. Опишите проблему и выберите срочность."],
+    ["Что происходит после отправки заявки?", "Техник или администратор принимает заявку и меняет её статус. Вы видите его в разделе «Мои заявки» в профиле."],
+    ["Почему я не вижу стоимость и телефоны?", "Стоимость видят только сотрудники, а телефоны преподавателей показываются после входа."],
+    ["Как найти вещь, если не знаю номер?", "Введите часть названия в поиске на главной странице или в каталоге, например «проектор»."],
+  ];
+  main.innerHTML = `<h1>Вопросы и ответы</h1><div class="faq">${items.map(([q, r], i) => `<details ${i === 0 ? "open" : ""}><summary>${q}</summary><p>${r}</p></details>`).join("")}</div>`;
+}
+
 // ===== профиль =====
 async function pageProfile() {
   const list = await api("/repairs?mine=1");
@@ -624,7 +671,7 @@ async function pageUsers() {
   const fields = (isNew) => [
     { name: "name", label: "Имя", req: 1 },
     ...(isNew ? [{ name: "login", label: "Логин", req: 1 }] : []),
-    { name: "password", label: isNew ? "Пароль (не короче 6 символов)" : "Новый пароль (пусто — не менять)", type: "password", req: isNew },
+    { name: "password", label: isNew ? "Пароль" : "Новый пароль (пусто — не менять)", type: "password", req: isNew },
     { name: "role", label: "Роль", options: Object.entries(ROLE).map(([v, t]) => ({ v, t })) },
     { name: "teacher_id", label: "Профиль преподавателя (для роли «Преподаватель»)", options: teacherOpts() },
   ];
