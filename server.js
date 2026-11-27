@@ -69,6 +69,8 @@ const bad = (res, msg) => res.status(400).json({ error: msg });
 const log = (req, action, details) =>
   q("INSERT INTO audit_log (user_name, action, details) VALUES (?,?,?)", [req.session.user.name, action, details]);
 const text = (v, max = 150) => String(v ?? "").trim().slice(0, max);
+// Стоимость видят только сотрудники; посетителям и обычным пользователям она скрыта
+const seesMoney = (req) => ["admin", "technician", "teacher"].includes(req.session.user?.role);
 
 // ---------- вход ----------
 const fails = new Map();
@@ -86,15 +88,42 @@ app.post("/api/login", wrap(async (req, res) => {
   res.json(req.session.user);
 }));
 app.post("/api/logout", (req, res) => req.session.destroy(() => res.json({ ok: true })));
-app.get("/api/me", auth(), (req, res) => res.json(req.session.user));
+// Для гостя возвращает null (это не ошибка: сайт открыт всем)
+app.get("/api/me", (req, res) => res.json(req.session.user || null));
+
+// Регистрация посетителя: роль «user» (может сообщать о неисправностях)
+const regs = new Map();
+app.post("/api/register", wrap(async (req, res) => {
+  const r = regs.get(req.ip) || { n: 0, t: Date.now() };
+  if (Date.now() - r.t > 60 * 60 * 1000) { r.n = 0; r.t = Date.now(); }
+  if (r.n >= 5) return res.status(429).json({ error: "Слишком много регистраций, попробуйте позже" });
+  const name = text(req.body.name, 100), login = text(req.body.login, 50), pw = String(req.body.password ?? "");
+  if (name.length < 2) return bad(res, "Укажите имя");
+  if (!/^[\p{L}\p{N}_.-]{3,50}$/u.test(login)) return bad(res, "Логин: 3–50 символов (буквы, цифры, точка, дефис, подчёркивание)");
+  if (pw.length < 6) return bad(res, "Пароль не короче 6 символов");
+  try {
+    const ins = await q("INSERT INTO users (name, login, password_hash, role) VALUES (?,?,?,'user')", [name, login, await bcrypt.hash(pw, 10)]);
+    r.n++; regs.set(req.ip, r);
+    req.session.user = { id: ins.insertId, name, role: "user", teacherId: null };
+    res.json(req.session.user);
+  } catch (e) {
+    if (e.code === "ER_DUP_ENTRY") return res.status(409).json({ error: "Этот логин уже занят" });
+    throw e;
+  }
+}));
 
 // ---------- справочники ----------
-app.get("/api/categories", auth(), wrap(async (req, res) => res.json(await q("SELECT * FROM categories ORDER BY id"))));
+app.get("/api/categories", wrap(async (req, res) => res.json(await q("SELECT * FROM categories ORDER BY id"))));
 
-app.get("/api/teachers", auth(), wrap(async (req, res) => res.json(await q(
-  `SELECT t.*, GROUP_CONCAT(DISTINCT r.number SEPARATOR ', ') rooms, COUNT(a.id) assets, COALESCE(SUM(a.cost),0) total
-   FROM teachers t LEFT JOIN rooms r ON r.teacher_id = t.id LEFT JOIN assets a ON a.room_id = r.id
-   GROUP BY t.id ORDER BY t.name`))));
+app.get("/api/teachers", wrap(async (req, res) => {
+  const rows = await q(
+    `SELECT t.*, GROUP_CONCAT(DISTINCT r.number SEPARATOR ', ') rooms, COUNT(a.id) assets, COALESCE(SUM(a.cost),0) total
+     FROM teachers t LEFT JOIN rooms r ON r.teacher_id = t.id LEFT JOIN assets a ON a.room_id = r.id
+     GROUP BY t.id ORDER BY t.name`);
+  // Телефон и суммы — только для вошедших
+  const money = seesMoney(req), logged = !!req.session.user;
+  res.json(rows.map((t) => ({ ...t, phone: logged ? t.phone : null, total: money ? t.total : null })));
+}));
 app.post("/api/teachers", auth("admin"), wrap(async (req, res) => {
   const { name, subject, phone } = req.body;
   if (!text(name)) return bad(res, "Укажите ФИО");
@@ -112,10 +141,14 @@ app.delete("/api/teachers/:id", auth("admin"), wrap(async (req, res) => {
   await log(req, "teacher-", "id " + req.params.id); res.json({ ok: true });
 }));
 
-app.get("/api/rooms", auth(), wrap(async (req, res) => res.json(await q(
-  `SELECT r.*, t.name teacher, COUNT(a.id) assets, COALESCE(SUM(a.cost),0) total
-   FROM rooms r LEFT JOIN teachers t ON t.id = r.teacher_id LEFT JOIN assets a ON a.room_id = r.id
-   GROUP BY r.id ORDER BY r.id`))));
+app.get("/api/rooms", wrap(async (req, res) => {
+  const rows = await q(
+    `SELECT r.*, t.name teacher, COUNT(a.id) assets, COALESCE(SUM(a.cost),0) total
+     FROM rooms r LEFT JOIN teachers t ON t.id = r.teacher_id LEFT JOIN assets a ON a.room_id = r.id
+     GROUP BY r.id ORDER BY r.id`);
+  const money = seesMoney(req);
+  res.json(rows.map((r) => ({ ...r, total: money ? r.total : null })));
+}));
 const roomVals = (b) => [text(b.number, 20), text(b.name, 100), text(b.building, 50), +b.floor || 0, b.teacher_id || null];
 app.post("/api/rooms", auth("admin"), wrap(async (req, res) => {
   if (!text(req.body.number) || !text(req.body.name)) return bad(res, "Укажите номер и название");
@@ -133,19 +166,21 @@ app.delete("/api/rooms/:id", auth("admin"), wrap(async (req, res) => {
 }));
 
 // ---------- имущество ----------
-app.get("/api/assets", auth(), wrap(async (req, res) => {
-  const { q: s, status, categoryId, roomId, page = 1, limit = 10 } = req.query;
+app.get("/api/assets", wrap(async (req, res) => {
+  const { q: s, status, categoryId, roomId, sort, dir } = req.query;
+  const page = Math.max(1, +req.query.page || 1), limit = Math.min(10000, Math.max(1, +req.query.limit || 10));
   const w = [], p = [];
   if (s) { w.push("(a.name LIKE ? OR a.inventory_no LIKE ?)"); p.push(`%${s}%`, `%${s}%`); }
   if (status) { w.push("a.status = ?"); p.push(status); }
   if (categoryId) { w.push("a.category_id = ?"); p.push(categoryId); }
   if (roomId) { w.push("a.room_id = ?"); p.push(roomId); }
-  // Преподаватель видит только имущество своих кабинетов
-  if (req.session.user.role === "teacher") { w.push("r.teacher_id = ?"); p.push(req.session.user.teacherId); }
+  const money = seesMoney(req);
+  const cols = { name: "a.name", inventory_no: "a.inventory_no", room: "r.number", status: "a.status", ...(money ? { cost: "a.cost" } : {}) };
+  const order = `${cols[sort] || "a.id"} ${dir === "desc" ? "DESC" : "ASC"}`;
   const base = `FROM assets a JOIN rooms r ON r.id = a.room_id LEFT JOIN teachers t ON t.id = r.teacher_id ${w.length ? "WHERE " + w.join(" AND ") : ""}`;
   const [{ n }] = await q(`SELECT COUNT(*) n ${base}`, p);
-  const rows = await q(`SELECT a.*, r.number room, t.name teacher ${base} ORDER BY a.id LIMIT ? OFFSET ?`, [...p, +limit, (page - 1) * limit]);
-  res.json({ total: n, rows });
+  const rows = await q(`SELECT a.*, r.number room, t.name teacher ${base} ORDER BY ${order}, a.id LIMIT ? OFFSET ?`, [...p, limit, (page - 1) * limit]);
+  res.json({ total: n, rows: rows.map((a) => (money ? a : { ...a, cost: null })) });
 }));
 const assetOk = (b) => text(b.name) && text(b.inventory_no, 30) && b.category_id && +b.cost >= 0 && b.cost !== "";
 app.post("/api/assets", auth("admin"), wrap(async (req, res) => {
@@ -182,47 +217,68 @@ app.delete("/api/assets/:id", auth("admin"), wrap(async (req, res) => {
   await q("DELETE FROM assets WHERE id=?", [req.params.id]);
   await log(req, "asset-", "id " + req.params.id); res.json({ ok: true });
 }));
-app.get("/api/assets/:id/history", auth(), wrap(async (req, res) => res.json(await q(
+app.get("/api/assets/:id", wrap(async (req, res) => {
+  const [a] = await q("SELECT a.*, r.number room, t.name teacher FROM assets a JOIN rooms r ON r.id = a.room_id LEFT JOIN teachers t ON t.id = r.teacher_id WHERE a.id = ?", [req.params.id]);
+  if (!a) return res.status(404).json({ error: "Не найдено" });
+  res.json(seesMoney(req) ? a : { ...a, cost: null });
+}));
+app.get("/api/assets/:id/history", wrap(async (req, res) => res.json(await q(
   "SELECT s.date, s.reason, r.number room FROM assignments s JOIN rooms r ON r.id = s.room_id WHERE s.asset_id = ? ORDER BY s.id", [req.params.id]))));
 
 // ---------- ремонт ----------
-app.get("/api/repairs", auth(), wrap(async (req, res) => {
-  const teacher = req.session.user.role === "teacher";
-  res.json(await q(
-    `SELECT p.*, a.name asset, a.inventory_no, rm.number room FROM repairs p
-     JOIN assets a ON a.id = p.asset_id JOIN rooms rm ON rm.id = a.room_id
-     ${teacher ? "WHERE rm.teacher_id = ?" : ""} ORDER BY p.id DESC`, teacher ? [req.session.user.teacherId] : []));
+app.get("/api/repairs", wrap(async (req, res) => {
+  const u = req.session.user, mine = req.query.mine === "1";
+  if (mine && !u) return res.status(401).json({ error: "Требуется вход" });
+  const rows = await q(
+    `SELECT p.id, p.asset_id, p.description, p.priority, p.status, p.date, p.created_by, p.user_id, a.name asset, a.inventory_no, rm.number room
+     FROM repairs p JOIN assets a ON a.id = p.asset_id JOIN rooms rm ON rm.id = a.room_id
+     ${mine ? "WHERE p.user_id = ?" : ""} ORDER BY p.id DESC LIMIT 500`, mine ? [u.id] : []);
+  const staff = ["admin", "technician"].includes(u?.role);
+  // Имя автора видят сотрудники и сам автор
+  res.json(rows.map(({ user_id, ...r }) => ({ ...r, mine: !!u && user_id === u.id, created_by: staff || (u && user_id === u.id) ? r.created_by : null })));
 }));
-app.post("/api/repairs", auth("admin", "teacher"), wrap(async (req, res) => {
+app.post("/api/repairs", auth(), wrap(async (req, res) => {
   const u = req.session.user, b = req.body;
-  if (!b.asset_id || !text(b.description, 500)) return bad(res, "Выберите имущество и опишите проблему");
-  const [a] = await q(`SELECT a.id FROM assets a JOIN rooms r ON r.id = a.room_id WHERE a.id = ? ${u.role === "teacher" ? "AND r.teacher_id = ?" : ""}`,
-    u.role === "teacher" ? [b.asset_id, u.teacherId] : [b.asset_id]);
+  if (!b.asset_id || text(b.description, 500).length < 5) return bad(res, "Выберите имущество и опишите проблему (не короче 5 символов)");
+  const [{ n }] = await q("SELECT COUNT(*) n FROM repairs WHERE user_id=? AND date=?", [u.id, today()]);
+  if (n >= 10) return res.status(429).json({ error: "Сегодня уже отправлено 10 заявок — продолжите завтра" });
+  const [a] = await q("SELECT id, status FROM assets WHERE id = ?", [b.asset_id]);
   if (!a) return bad(res, "Имущество не найдено");
+  if (a.status === "списано") return bad(res, "Это имущество уже списано");
   const priority = PRIORITY.includes(b.priority) ? b.priority : "средний";
-  await q("INSERT INTO repairs (asset_id, description, priority, created_by, date) VALUES (?,?,?,?,?)", [a.id, text(b.description, 500), priority, u.name, today()]);
-  await q("UPDATE assets SET status='на ремонте' WHERE id=?", [a.id]);
+  await q("INSERT INTO repairs (asset_id, description, priority, created_by, user_id, date) VALUES (?,?,?,?,?,?)", [a.id, text(b.description, 500), priority, u.name, u.id, today()]);
+  // Заявка сотрудника сразу переводит имущество «на ремонт»; заявку посетителя сначала принимает администратор или техник
+  if (["admin", "technician", "teacher"].includes(u.role)) await q("UPDATE assets SET status='на ремонте' WHERE id=? AND status IN ('в эксплуатации','на складе')", [a.id]);
   await log(req, "repair+", `имущество ${a.id}`); res.json({ ok: true });
 }));
 app.patch("/api/repairs/:id/status", auth("admin", "technician"), wrap(async (req, res) => {
-  if (!REPAIR.includes(req.body.status)) return bad(res, "Неверный статус");
-  await q("UPDATE repairs SET status=? WHERE id=?", [req.body.status, req.params.id]);
-  if (req.body.status === "выполнена")
-    await q("UPDATE assets SET status='в эксплуатации' WHERE id=(SELECT asset_id FROM repairs WHERE id=?)", [req.params.id]);
-  await log(req, "repair", `заявка ${req.params.id}: ${req.body.status}`); res.json({ ok: true });
+  const st = req.body.status;
+  if (!REPAIR.includes(st)) return bad(res, "Неверный статус");
+  const [r] = await q("SELECT asset_id FROM repairs WHERE id=?", [req.params.id]);
+  if (!r) return res.status(404).json({ error: "Заявка не найдена" });
+  await q("UPDATE repairs SET status=? WHERE id=?", [st, req.params.id]);
+  if (["принята", "в работе", "ожидает запчасти"].includes(st))
+    await q("UPDATE assets SET status='на ремонте' WHERE id=? AND status IN ('в эксплуатации','на складе')", [r.asset_id]);
+  else if (st === "выполнена" || st === "отклонена") {
+    const [{ n }] = await q("SELECT COUNT(*) n FROM repairs WHERE asset_id=? AND id<>? AND status NOT IN ('выполнена','отклонена')", [r.asset_id, req.params.id]);
+    if (!n) await q("UPDATE assets SET status='в эксплуатации' WHERE id=? AND status='на ремонте'", [r.asset_id]);
+  }
+  await log(req, "repair", `заявка ${req.params.id}: ${st}`); res.json({ ok: true });
 }));
 
 // ---------- главная и журнал ----------
-app.get("/api/dashboard", auth("admin", "technician"), wrap(async (req, res) => {
+app.get("/api/dashboard", wrap(async (req, res) => {
   const [t] = await q("SELECT COUNT(*) n, COALESCE(SUM(cost),0) total FROM assets");
-  const openSql = "FROM repairs r JOIN assets a ON a.id = r.asset_id WHERE r.status NOT IN ('выполнена','отклонена')";
+  const openSql = "FROM repairs r JOIN assets a ON a.id = r.asset_id JOIN rooms rm ON rm.id = a.room_id WHERE r.status NOT IN ('выполнена','отклонена')";
   const [o] = await q(`SELECT COUNT(*) n ${openSql}`);
+  const [rc] = await q("SELECT COUNT(*) n FROM rooms");
   const [nt] = await q("SELECT COUNT(*) n FROM rooms WHERE teacher_id IS NULL");
   res.json({
-    count: t.n, total: t.total, open: o.n, noTeacher: nt.n,
+    count: t.n, total: seesMoney(req) ? t.total : null, open: o.n, rooms: rc.n, noTeacher: nt.n,
     byStatus: await q("SELECT status, COUNT(*) n FROM assets GROUP BY status"),
     byCategory: await q("SELECT c.id, c.name, COUNT(a.id) n FROM categories c LEFT JOIN assets a ON a.category_id = c.id GROUP BY c.id ORDER BY c.id"),
-    openList: await q(`SELECT a.name asset, r.description, r.status ${openSql} ORDER BY r.id DESC LIMIT 5`),
+    byBuilding: await q("SELECT r.building, COUNT(a.id) n FROM rooms r LEFT JOIN assets a ON a.room_id = r.id GROUP BY r.building ORDER BY r.building"),
+    openList: await q(`SELECT a.id asset_id, a.name asset, a.inventory_no, rm.number room, r.description, r.status, r.date ${openSql} ORDER BY r.id DESC LIMIT 5`),
   });
 }));
 app.get("/api/log", auth("admin"), wrap(async (req, res) => res.json(await q("SELECT * FROM audit_log ORDER BY id DESC LIMIT 200"))));
@@ -264,7 +320,7 @@ app.post("/api/inventory/:id/close", auth("admin"), wrap(async (req, res) => {
 }));
 
 // ---------- пользователи ----------
-const ROLES = ["admin", "technician", "teacher"];
+const ROLES = ["admin", "technician", "teacher", "user"];
 const userOk = (b) => text(b.name, 100) && ROLES.includes(b.role) && (b.role !== "teacher" || b.teacher_id);
 const onlyAdmin = async (id) => {
   const [u] = await q("SELECT role FROM users WHERE id=?", [id]);
@@ -305,6 +361,17 @@ app.post("/api/password", auth(), wrap(async (req, res) => {
   await q("UPDATE users SET password_hash=? WHERE id=?", [await bcrypt.hash(req.body.new, 10), req.session.user.id]);
   await log(req, "password", "смена пароля"); res.json({ ok: true });
 }));
+
+// Обновляет старую базу без повторной загрузки данных: роль «user» и автор заявки
+async function ensureSchema() {
+  try {
+    const [c] = await q("SELECT COLUMN_TYPE t FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME='users' AND COLUMN_NAME='role'", [dbName]);
+    if (c && !c.t.includes("'user'")) await q("ALTER TABLE users MODIFY role ENUM('admin','technician','teacher','user') NOT NULL");
+    const [u] = await q("SELECT COUNT(*) n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME='repairs' AND COLUMN_NAME='user_id'", [dbName]);
+    if (c && !u.n) await q("ALTER TABLE repairs ADD COLUMN user_id INT NULL, ADD FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL");
+  } catch (e) { console.error("Проверка схемы базы:", e.message); }
+}
+await ensureSchema();
 
 const port = process.env.PORT || 3000;
 app.listen(port, () => console.log(`Сайт: http://localhost:${port}`));

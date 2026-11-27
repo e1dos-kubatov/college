@@ -27,7 +27,7 @@ CREATE TABLE users (
   name VARCHAR(100) NOT NULL,
   login VARCHAR(50) NOT NULL UNIQUE,
   password_hash VARCHAR(100) NOT NULL,
-  role ENUM('admin','technician','teacher') NOT NULL,
+  role ENUM('admin','technician','teacher','user') NOT NULL,
   teacher_id INT NULL,
   FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL
 );
@@ -59,8 +59,10 @@ CREATE TABLE repairs (
   priority ENUM('низкий','средний','высокий') NOT NULL DEFAULT 'средний',
   status ENUM('новая','принята','в работе','ожидает запчасти','выполнена','отклонена') NOT NULL DEFAULT 'новая',
   created_by VARCHAR(100),
+  user_id INT NULL,
   date DATE NOT NULL,
-  FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE
+  FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 CREATE TABLE audit_log (
   id INT AUTO_INCREMENT PRIMARY KEY,

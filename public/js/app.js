@@ -1,26 +1,38 @@
 // ===== помощники =====
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const money = (n) => Number(n).toLocaleString("ru-RU");
+const money = (n) => (n == null ? "—" : Number(n).toLocaleString("ru-RU"));
 const opts = (list, sel, label = (x) => x.name) =>
   list.map((x) => `<option value="${x.id}" ${String(x.id) === String(sel) ? "selected" : ""}>${esc(label(x))}</option>`).join("");
 const sopts = (list, sel) => list.map((s) => `<option ${s === sel ? "selected" : ""}>${esc(s)}</option>`).join("");
 
 const STATUSES = ["в эксплуатации", "на складе", "на ремонте", "неисправно", "списано"];
 const REPAIR = ["новая", "принята", "в работе", "ожидает запчасти", "выполнена", "отклонена"];
-const COLORS = ["#0f5c5c", "#3b5ba9", "#8a5a2b", "#7a3f8f", "#c0562a", "#4f6b3a"];
+const PRIORITY = ["низкий", "средний", "высокий"];
+const ST_CLASS = { "в эксплуатации": "ok", "на складе": "info", "на ремонте": "warn", "неисправно": "bad", "списано": "off",
+  "новая": "info", "принята": "info", "в работе": "warn", "ожидает запчасти": "warn", "выполнена": "ok", "отклонена": "off",
+  "низкий": "off", "средний": "warn", "высокий": "bad" };
+const COLORS = ["#2646d4", "#0b8a7a", "#b0682a", "#7b3fc4", "#d2452f", "#4d7a2a"];
+const ROLE = { admin: "Администратор", technician: "Технический специалист", teacher: "Преподаватель", user: "Пользователь" };
+const chip = (label) => `<span class="chip ${ST_CLASS[label] || "off"}">${esc(label)}</span>`;
+const tag = (no, big) => `<span class="tag${big ? " lg" : ""}">${esc(no)}</span>`;
+const icon = (id, cls = "thumb") => `<img class="${cls}" src="/img/cat-${id}.svg" alt="">`;
+const seesMoney = () => ["admin", "technician", "teacher"].includes(user?.role);
 
 let user = null;
+let qp = new URLSearchParams();
 let ref = { rooms: [], teachers: [], categories: [] };
 const main = $("#main");
 document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+const refreshRef = async () => { [ref.rooms, ref.teachers, ref.categories] = await Promise.all([api("/rooms"), api("/teachers"), api("/categories")]); };
+const teacherOpts = () => [{ v: "", t: "Не назначен" }, ...ref.teachers.map((t) => ({ v: t.id, t: t.name }))];
 
 function toast(msg, bad) {
   const t = $("#toast");
   t.textContent = msg;
   t.className = "show" + (bad ? " bad" : "");
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => (t.className = ""), 2600);
+  toast.t = setTimeout(() => (t.className = ""), 2800);
 }
 
 async function api(path, method = "GET", body) {
@@ -30,20 +42,24 @@ async function api(path, method = "GET", body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && path !== "/login") { showLogin(); throw new Error("401"); }
-  if (!r.ok) { if (path !== "/login") toast(data.error || "Ошибка", true); throw new Error(data.error || "Ошибка"); }
+  const authPath = path === "/login" || path === "/register";
+  if (r.status === 401 && !authPath) { user = null; renderChrome(); openAuth("Войдите, чтобы продолжить"); throw new Error("401"); }
+  if (!r.ok) { if (!authPath) toast(data?.error || "Ошибка", true); throw new Error(data?.error || "Ошибка"); }
   return data;
 }
 
-function ask(title, fields, v = {}) {
+// Диалог с формой: возвращает введённые значения или null при отмене
+function ask(title, fields, v = {}, okLabel = "Сохранить") {
   return new Promise((resolve) => {
     const d = document.createElement("dialog");
     const input = (f) => f.options
       ? `<select name="${f.name}">${f.options.map((o) => `<option value="${esc(o.v)}" ${String(o.v) === String(v[f.name] ?? "") ? "selected" : ""}>${esc(o.t)}</option>`).join("")}</select>`
-      : `<input name="${f.name}" type="${f.type || "text"}" ${f.type === "number" ? 'min="0" step="any"' : ""} value="${esc(v[f.name])}" ${f.req ? "required" : ""}>`;
+      : f.area
+        ? `<textarea name="${f.name}" rows="3" ${f.req ? "required" : ""}>${esc(v[f.name])}</textarea>`
+        : `<input name="${f.name}" type="${f.type || "text"}" ${f.type === "number" ? 'min="0" step="any"' : ""} value="${esc(v[f.name])}" ${f.req ? "required" : ""}>`;
     d.innerHTML = `<form method="dialog"><h3>${esc(title)}</h3>
       ${fields.map((f) => `<label>${esc(f.label)}${input(f)}</label>`).join("")}
-      <div class="actions"><button value="cancel" formnovalidate>Отмена</button><button class="primary" value="ok">Сохранить</button></div></form>`;
+      <div class="actions"><button value="cancel" formnovalidate>Отмена</button><button class="primary" value="ok">${esc(okLabel)}</button></div></form>`;
     document.body.append(d);
     d.showModal();
     d.addEventListener("close", () => {
@@ -62,130 +78,125 @@ function info(title, html) {
   d.addEventListener("close", () => d.remove());
 }
 
-const PAGES = [
-  { id: "", label: "Главная", roles: ["admin", "technician"], run: pageDashboard },
-  { id: "assets", label: "Имущество",  roles: ["admin", "teacher"], run: pageAssets },
-  { id: "rooms", label: "Кабинеты",  roles: ["admin"], run: pageRooms },
-  { id: "teachers", label: "Преподаватели",  roles: ["admin"], run: pageTeachers },
-  { id: "repairs", label: "Ремонт",  roles: ["admin", "technician", "teacher"], run: pageRepairs },
-  { id: "reports", label: "Отчёты",  roles: ["admin"], run: pageReports },
-  { id: "inventory", label: "Инвентаризация",  roles: ["admin"], run: pageInventory },
-  { id: "writeoffs", label: "Списание",  roles: ["admin"], run: pageWriteoffs },
-  { id: "users", label: "Пользователи",  roles: ["admin"], run: pageUsers },
-  { id: "log", label: "Журнал",  roles: ["admin"], run: pageLog },
-];
-const ROLE = { admin: "Администратор", technician: "Технический специалист", teacher: "Преподаватель" };
-const allowed = () => {
-    if (!user || !user.role) {
-        return [];
-    }
+// ===== вход и регистрация =====
+const requireAuth = (reason) => (user ? Promise.resolve(true) : openAuth(reason));
 
-    return PAGES.filter((p) => p.roles.includes(user.role));
-};
-function showLogin() {
-  user = null;
-  $("#app").hidden = true;
-  $("#login").hidden = false;
-}
-
-
-async function showApp() {
-    // Проверка авторизации
-    if (!user || !user.role) {
-        showLogin();
-        return;
-    }
-
-    // Проверка существования роли
-    const pages = allowed();
-
-    if (!pages.length) {
-        showLogin();
-        return;
-    }
-
-    // Показываем приложение
-    $("#login").hidden = true;
-    $("#app").hidden = false;
-
-    try {
-        // Загружаем справочники
-        const [rooms, teachers, categories] = await Promise.all([
-            api("/rooms"),
-            api("/teachers"),
-            api("/categories")
-        ]);
-
-        ref.rooms = rooms;
-        ref.teachers = teachers;
-        ref.categories = categories;
-
-        // Формируем меню без иконок
-        $("#nav").innerHTML = pages.map((p) => `
-            <a href="#/${p.id}" data-id="${p.id}">
-                ${esc(p.label)}
-            </a>
-        `).join("");
-
-        // Информация о пользователе
-        if ($("#who")) {
-            $("#who").innerHTML = `
-                <b>${esc(user.name)}</b>
-                <small>${esc(ROLE[user.role] || user.role)}</small>
-                <button id="pwd">Сменить пароль</button>
-                <button id="theme">Светлая / тёмная тема</button>
-                <button id="logout">Выйти</button>
-            `;
-        }
-
-        // Открываем текущую страницу
+function openAuth(reason = "", tab = "login") {
+  return new Promise((resolve) => {
+    $("dialog.auth")?.remove();
+    const d = document.createElement("dialog");
+    d.className = "auth";
+    d.innerHTML = `<button class="x" type="button" aria-label="Закрыть" data-close>✕</button>
+      <h3 id="authTitle"></h3><p class="hint">${esc(reason)}</p>
+      <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="login">Вход</button><button type="button" role="tab" data-tab="register">Регистрация</button></div>
+      <form id="authForm">
+        <label data-reg>Ваше имя<input name="name" autocomplete="name"></label>
+        <label>Логин<input name="login" autocomplete="username" required></label>
+        <label>Пароль<input name="password" type="password" minlength="6" required></label>
+        <p class="error" role="alert"></p>
+        <button class="primary" id="authSubmit"></button>
+      </form>`;
+    let mode = tab, ok = false;
+    const set = (m) => {
+      mode = m;
+      d.querySelectorAll("[data-tab]").forEach((b) => b.setAttribute("aria-selected", b.dataset.tab === m));
+      d.querySelectorAll("[data-reg]").forEach((l) => { l.hidden = m !== "register"; $("input", l).required = m === "register"; });
+      $("#authTitle", d).textContent = m === "login" ? "Вход на сайт" : "Создать аккаунт";
+      $("#authSubmit", d).textContent = m === "login" ? "Войти" : "Зарегистрироваться";
+      $("[name=password]", d).autocomplete = m === "login" ? "current-password" : "new-password";
+      $(".error", d).textContent = "";
+    };
+    d.addEventListener("click", (e) => {
+      if (e.target.dataset.tab) set(e.target.dataset.tab);
+      if (e.target.dataset.close !== undefined) d.close();
+    });
+    $("#authForm", d).onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        user = await api(mode === "login" ? "/login" : "/register", "POST", Object.fromEntries(new FormData(e.target)));
+        ok = true;
+        d.close();
+        toast(mode === "login" ? `Здравствуйте, ${user.name}!` : "Аккаунт создан, вы вошли на сайт");
+        await refreshRef();
+        renderChrome();
         route();
-
-    } catch (error) {
-        console.error("Ошибка загрузки приложения:", error);
-    }
+      } catch (err) { $(".error", d).textContent = err.message; }
+    };
+    d.addEventListener("close", () => { d.remove(); resolve(ok); });
+    document.body.append(d);
+    set(tab);
+    d.showModal();
+  });
 }
 
+// ===== страницы и маршруты =====
+const MGR = ["admin"];
+const PAGES = [
+  { id: "", label: "Главная", run: pageHome },
+  { id: "assets", label: "Имущество", run: pageAssets },
+  { id: "rooms", label: "Кабинеты", run: pageRooms },
+  { id: "teachers", label: "Преподаватели", run: pageTeachers },
+  { id: "repairs", label: "Ремонт", run: pageRepairs },
+  { id: "profile", label: "Профиль", roles: ["admin", "technician", "teacher", "user"], hide: true, run: pageProfile },
+  { id: "reports", label: "Отчёты", roles: MGR, group: 1, run: pageReports },
+  { id: "inventory", label: "Инвентаризация", roles: MGR, group: 1, run: pageInventory },
+  { id: "writeoffs", label: "Списание", roles: MGR, group: 1, run: pageWriteoffs },
+  { id: "users", label: "Пользователи", roles: MGR, group: 1, run: pageUsers },
+  { id: "log", label: "Журнал действий", roles: MGR, group: 1, run: pageLog },
+];
+const canSee = (p) => !p.roles || (user && p.roles.includes(user.role));
+
+function renderChrome() {
+  const vis = PAGES.filter((p) => !p.hide && canSee(p));
+  const link = (p) => `<a href="#/${p.id}" data-id="${p.id}">${p.label}</a>`;
+  const mgr = vis.filter((p) => p.group);
+  $("#nav").innerHTML = vis.filter((p) => !p.group).map(link).join("") +
+    (mgr.length ? `<details class="menu"><summary>Управление</summary><div class="menu-pop">${mgr.map(link).join("")}</div></details>` : "");
+  $("#authBox").innerHTML = user
+    ? `<details class="menu right"><summary class="me"><span class="avatar-s">${esc(user.name.slice(0, 1))}</span><span class="me-name">${esc(user.name)}</span></summary>
+        <div class="menu-pop"><p class="who"><b>${esc(user.name)}</b><small>${ROLE[user.role]}</small></p><a href="#/profile">Профиль и мои заявки</a><button data-act="logout">Выйти</button></div></details>`
+    : `<button data-act="login">Войти</button><button class="primary" data-act="signup">Регистрация</button>`;
+}
 
 function route() {
-  if (!user) return;
-  const id = location.hash.replace(/^#\//, "");
-  const page = allowed().find((p) => p.id === id) || allowed()[0];
-  if (location.hash !== "#/" + page.id) { location.hash = "#/" + page.id; return; }
+  const [id, query = ""] = location.hash.replace(/^#\//, "").split("?");
+  qp = new URLSearchParams(query);
+  const page = PAGES.find((p) => p.id === id);
+  if (!page) { location.hash = "#/"; return; }
+  if (!canSee(page)) {
+    if (!user) openAuth("Эта страница доступна после входа");
+    location.hash = "#/";
+    return;
+  }
+  document.body.classList.remove("nav-open");
+  document.querySelectorAll("details.menu[open]").forEach((m) => (m.open = false));
   document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.id === page.id));
-  page.run();
+  document.querySelectorAll("#nav .menu").forEach((m) => m.classList.toggle("active", !!$(".active", m)));
+  document.title = (page.id ? page.label + " · " : "") + "Учёт имущества колледжа";
+  main.onclick = main.onchange = null;
+  main.setAttribute("aria-busy", "true");
+  window.scrollTo(0, 0);
+  Promise.resolve(page.run()).catch(() => {}).finally(() => main.removeAttribute("aria-busy"));
 }
 window.addEventListener("hashchange", route);
+const goHome = () => (location.hash === "#/" || !location.hash ? route() : (location.hash = "#/"));
 
-$("#loginForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-
-    $("#loginError").textContent = "";
-
-    try {
-        user = await api(
-            "/login",
-            "POST",
-            Object.fromEntries(new FormData(e.target))
-        );
-
-        e.target.reset();
-
-        await showApp();
-
-    } catch (err) {
-        $("#loginError").textContent = err.message;
-    }
-});
 document.addEventListener("click", async (e) => {
-  if (e.target.id === "logout") { await api("/logout", "POST"); location.hash = ""; showLogin(); }
-  if (e.target.id === "theme") {
+  document.querySelectorAll("details.menu[open]").forEach((m) => { if (!m.contains(e.target)) m.open = false; });
+  const act = e.target.closest("[data-act]")?.dataset.act;
+  if (!act) return;
+  if (act === "burger") document.body.classList.toggle("nav-open");
+  if (act === "login") openAuth("", "login");
+  if (act === "signup") openAuth("Регистрация нужна, чтобы сообщать о поломках", "register");
+  if (act === "report") reportFault();
+  if (act === "logout") { await api("/logout", "POST"); user = null; await refreshRef(); renderChrome(); toast("Вы вышли из аккаунта"); goHome(); }
+  if (act === "theme") {
     const cur = document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     const next = cur === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
     localStorage.setItem("theme", next);
   }
-  if (e.target.id === "pwd") {
+  if (act === "pwd") {
     const v = await ask("Смена пароля", [
       { name: "old", label: "Старый пароль", type: "password", req: 1 },
       { name: "new", label: "Новый пароль (не короче 6 символов)", type: "password", req: 1 },
@@ -194,31 +205,104 @@ document.addEventListener("click", async (e) => {
   }
 });
 
-async function pageDashboard() {
-  const d = await api("/dashboard");
-  const pct = (n) => (d.count ? (n / d.count) * 100 : 0) + "%";
-  const byStatus = (s) => d.byStatus.find((x) => x.status === s)?.n || 0;
-  main.innerHTML = `
-    <div class="hero"><img src="/img/hero.svg" alt=""><h2>Добро пожаловать, ${esc(user.name)}!</h2></div>
-    <ul class="stats">
-      <li><b>${d.count}</b>единиц имущества</li>
-      <li><b>${money(d.total)}</b>учётная стоимость, сом</li>
-      <li><b>${byStatus("в эксплуатации")}</b>в эксплуатации</li>
-      <li><b>${d.open}</b>открытых заявок на ремонт</li>
-    </ul>
-    <div class="two">
-      <section class="card"><h3>По статусам</h3>
-        ${STATUSES.map((s) => `<div class="bar"><span>${s}</span><i style="width:${pct(byStatus(s))}"></i><b>${byStatus(s)}</b></div>`).join("")}</section>
-      <section class="card"><h3>По категориям</h3>
-        ${d.byCategory.map((c, i) => `<div class="bar"><span><img class="mini" src="/img/cat-${c.id}.svg" alt="">${esc(c.name)}</span><i style="width:${pct(c.n)};background:${COLORS[i % 6]}"></i><b>${c.n}</b></div>`).join("")}</section>
-    </div>
-    <section class="card"><h3>Требует внимания</h3><ul class="plain">
-      ${d.openList.map((r) => `<li>🛠️ ${esc(r.asset)} — ${esc(r.description)} (${esc(r.status)})</li>`).join("")}
-      ${d.noTeacher ? `<li>🚪 Кабинетов без ответственного преподавателя: ${d.noTeacher}</li>` : ""}
-      ${!d.openList.length && !d.noTeacher ? "<li>Всё в порядке</li>" : ""}
-    </ul></section>`;
+// ===== окно имущества и заявка о поломке =====
+async function openAsset(a) {
+  const hist = await api(`/assets/${a.id}/history`);
+  const cat = ref.categories.find((c) => c.id == a.category_id)?.name || "";
+  const d = document.createElement("dialog");
+  d.className = "sheet";
+  d.innerHTML = `<form method="dialog">
+    <div class="sheet-head">${icon(a.category_id, "cat-ico")}<div><h3>${esc(a.name)}</h3><p>${tag(a.inventory_no, true)} ${chip(a.status)}</p></div></div>
+    <dl class="meta"><div><dt>Категория</dt><dd>${esc(cat)}</dd></div>
+      <div><dt>Кабинет</dt><dd><a href="#/assets?room=${a.room_id}">${esc(a.room)}</a></dd></div>
+      <div><dt>Ответственный</dt><dd>${esc(a.teacher || "не назначен")}</dd></div>
+      ${a.cost != null ? `<div><dt>Стоимость</dt><dd>${money(a.cost)} сом</dd></div>` : ""}</dl>
+    <h4>История перемещений</h4>
+    <ol class="timeline">${hist.map((h) => `<li><time>${esc(h.date)}</time>${esc(h.reason)}, кабинет ${esc(h.room)}</li>`).join("") || "<li>Записей пока нет</li>"}</ol>
+    <div class="actions"><button value="x">Закрыть</button>${a.status !== "списано" ? '<button type="button" class="primary" id="rep">Сообщить о поломке</button>' : ""}</div></form>`;
+  d.addEventListener("click", (e) => { if (e.target.closest("a")) d.close(); });
+  document.body.append(d);
+  d.showModal();
+  $("#rep", d)?.addEventListener("click", () => { d.close(); reportFault(a); });
+  d.addEventListener("close", () => d.remove());
+}
+const openAssetById = async (id) => openAsset(await api("/assets/" + id));
+
+async function reportFault(asset) {
+  if (!(await requireAuth("Чтобы сообщить о неисправности, войдите или зарегистрируйтесь"))) return;
+  const fields = [];
+  if (!asset) {
+    const { rows } = await api("/assets?limit=1000&sort=name");
+    fields.push({ name: "asset_id", label: "Что сломалось?", options: rows.filter((a) => a.status !== "списано").map((a) => ({ v: a.id, t: `${a.inventory_no} — ${a.name} (каб. ${a.room})` })) });
+  }
+  fields.push({ name: "description", label: "Опишите проблему", area: true, req: 1 }, { name: "priority", label: "Насколько срочно?", options: PRIORITY.map((p) => ({ v: p, t: p })) });
+  const v = await ask(asset ? `Неисправность: ${asset.name}` : "Заявка на ремонт", fields, { priority: "средний" }, "Отправить заявку");
+  if (!v) return;
+  await api("/repairs", "POST", { ...v, asset_id: asset ? asset.id : v.asset_id });
+  toast("Заявка отправлена");
+  if (/^(#\/)?(repairs|profile)?$/.test(location.hash)) route();
 }
 
+// ===== главная =====
+async function pageHome() {
+  const d = await api("/dashboard");
+  const sv = (s) => d.byStatus.find((x) => x.status === s)?.n || 0;
+  const maxB = Math.max(1, ...d.byBuilding.map((b) => b.n));
+  main.innerHTML = `
+    <section class="hero">
+      <div>
+        <h1>Что где стоит в колледже</h1>
+        <p class="lead">Найдите любое оборудование или мебель по названию или инвентарному номеру. Смотреть каталог можно без входа. Войти нужно, только чтобы сообщить о поломке.</p>
+        <div class="finder"><label class="sr" for="finder">Поиск имущества</label>
+          <input id="finder" type="search" placeholder="Проектор, ноутбук, INV-0012…" autocomplete="off"><ul id="found" hidden></ul></div>
+      </div>
+      <aside class="hero-side"><h2>Сейчас в ремонте</h2>
+        ${d.openList.length ? `<ul>${d.openList.map((r) => `<li><button data-asset="${r.asset_id}">${tag(r.inventory_no)}<span>${esc(r.asset)}</span><small>каб. ${esc(r.room)} · ${esc(r.status)}</small></button></li>`).join("")}</ul><a href="#/repairs">Все заявки</a>`
+          : "<p>Открытых заявок нет, всё работает.</p>"}
+      </aside>
+    </section>
+    <dl class="facts">
+      <div><dt>единиц имущества</dt><dd>${d.count}</dd></div>
+      <div><dt>кабинетов</dt><dd>${d.rooms}</dd></div>
+      <div><dt>в эксплуатации</dt><dd>${sv("в эксплуатации")}</dd></div>
+      <div><dt>открытых заявок</dt><dd>${d.open}</dd></div>
+      ${d.total != null ? `<div><dt>учётная стоимость, сом</dt><dd>${money(d.total)}</dd></div>` : ""}
+    </dl>
+    <div class="sec-h"><h2>Категории</h2><a href="#/assets">Весь каталог</a></div>
+    <div class="cats">${d.byCategory.map((c) => `<a class="cat" href="#/assets?cat=${c.id}">${icon(c.id, "cat-ico")}<b>${esc(c.name)}</b><span>${c.n} ед.</span></a>`).join("")}</div>
+    <div class="sec-h"><h2>Состояние имущества</h2></div>
+    <div class="two">
+      <section class="card"><div class="seg" role="img" aria-label="Распределение по статусам">${STATUSES.map((s) => `<span class="${ST_CLASS[s]}" style="flex:${sv(s)}" title="${s}: ${sv(s)}"></span>`).join("")}</div>
+        <ul class="legend">${STATUSES.map((s) => `<li class="${ST_CLASS[s]}">${s}<b>${sv(s)}</b></li>`).join("")}</ul></section>
+      <section class="card"><h3>По корпусам</h3><div class="bars">${d.byBuilding.map((b) => `<div><span>${esc(b.building || "—")}</span><i style="width:${(b.n / maxB) * 100}%"></i><b>${b.n}</b></div>`).join("")}</div></section>
+    </div>
+    <section class="cta"><div><h2>Заметили поломку?</h2><p>Создайте аккаунт или войдите и отправьте заявку. Техник увидит её сразу.</p></div>
+      <button data-act="report">Сообщить о неисправности</button></section>`;
+
+  const inp = $("#finder"), box = $("#found");
+  let rows = [], t;
+  inp.oninput = () => {
+    clearTimeout(t);
+    t = setTimeout(async () => {
+      const v = inp.value.trim();
+      if (!v) { box.hidden = true; return; }
+      const res = await api("/assets?" + new URLSearchParams({ q: v, limit: 6 }));
+      rows = res.rows;
+      box.hidden = false;
+      box.innerHTML = rows.map((a, i) => `<li><button data-i="${i}">${icon(a.category_id)}<span class="f-name">${esc(a.name)}<small>каб. ${esc(a.room)}${a.teacher ? " · " + esc(a.teacher) : ""}</small></span>${tag(a.inventory_no)}${chip(a.status)}</button></li>`).join("") +
+        (rows.length ? (res.total > rows.length ? `<li><a href="#/assets?q=${encodeURIComponent(v)}">Показать все результаты: ${res.total}</a></li>` : "") : '<li class="none">Ничего не найдено. Попробуйте часть названия.</li>');
+    }, 200);
+  };
+  inp.onkeydown = (e) => { if (e.key === "Enter" && inp.value.trim()) location.hash = "#/assets?q=" + encodeURIComponent(inp.value.trim()); if (e.key === "Escape") box.hidden = true; };
+  main.onclick = (e) => {
+    const b = e.target.closest("button[data-i]"), r = e.target.closest("button[data-asset]");
+    if (b) openAsset(rows[b.dataset.i]);
+    if (r) openAssetById(r.dataset.asset);
+    if (!e.target.closest(".finder")) box.hidden = true;
+  };
+}
+
+// ===== имущество =====
 const assetFields = (withRoom) => [
   { name: "inventory_no", label: "Инв. номер", req: 1 },
   { name: "name", label: "Название", req: 1 },
@@ -228,41 +312,41 @@ const assetFields = (withRoom) => [
 ];
 
 async function pageAssets() {
-  const admin = user.role === "admin";
-  let page = 1, rows = [];
-  main.innerHTML = `<h2>Имущество</h2>
+  const admin = user?.role === "admin", showCost = seesMoney();
+  const s = { q: qp.get("q") || "", cat: qp.get("cat") || "", room: qp.get("room") || "", st: qp.get("st") || "", sort: "", dir: "asc", page: 1 };
+  main.innerHTML = `<h1>Имущество</h1><p class="sub">Каталог всего оборудования и мебели. Нажмите на название, чтобы увидеть подробности.</p>
     <div class="toolbar">
-      <input id="q" placeholder="Поиск по названию или номеру">
-      <select id="cat"><option value="">Все категории</option>${opts(ref.categories)}</select>
-      <select id="st"><option value="">Все статусы</option>${sopts(STATUSES)}</select>
+      <input id="q" type="search" placeholder="Название или номер" aria-label="Поиск" value="${esc(s.q)}">
+      <select id="cat" aria-label="Категория"><option value="">Все категории</option>${opts(ref.categories, s.cat)}</select>
+      <select id="room" aria-label="Кабинет"><option value="">Все кабинеты</option>${opts(ref.rooms, s.room, (r) => `${r.number} · ${r.name}`)}</select>
+      <select id="st" aria-label="Статус"><option value="">Любой статус</option>${sopts(STATUSES, s.st)}</select>
       ${admin ? '<button class="primary" id="add">+ Добавить</button>' : ""}
     </div><div id="list"></div>`;
-
-  async function load() {
-    const qs = new URLSearchParams({ q: $("#q").value, status: $("#st").value, categoryId: $("#cat").value, page, limit: 10 });
+  let rows = [];
+  const load = async () => {
+    const qs = new URLSearchParams({ q: s.q, status: s.st, categoryId: s.cat, roomId: s.room, sort: s.sort, dir: s.dir, page: s.page, limit: 12 });
     const res = await api("/assets?" + qs);
     rows = res.rows;
-    const pages = Math.max(1, Math.ceil(res.total / 10));
-    $("#list").innerHTML = `<div class="scroll"><table>
-      <thead><tr><th>Название</th><th>Инв. номер</th><th>Кабинет</th><th>Ответственный</th><th>Стоимость</th><th>Статус</th><th></th></tr></thead>
+    const pages = Math.max(1, Math.ceil(res.total / 12));
+    const th = (key, label, cls = "") => `<th class="${cls}" aria-sort="${s.sort === key ? (s.dir === "asc" ? "ascending" : "descending") : "none"}"><button class="sort" data-sort="${key}">${label}<i>${s.sort === key ? (s.dir === "asc" ? "↑" : "↓") : ""}</i></button></th>`;
+    $("#list").innerHTML = rows.length ? `<div class="scroll"><table>
+      <thead><tr>${th("name", "Название")}${th("inventory_no", "Номер")}${th("room", "Кабинет")}<th>Ответственный</th>${showCost ? th("cost", "Стоимость, сом", "num") : ""}${th("status", "Статус")}<th><span class="sr">Действия</span></th></tr></thead>
       <tbody>${rows.map((a) => `<tr>
-        <td class="name"><img class="thumb" src="/img/cat-${a.category_id}.svg" alt="">${esc(a.name)}</td>
-        <td>${esc(a.inventory_no)}</td>
-        <td>${admin ? `<select data-move="${a.id}">${opts(ref.rooms, a.room_id, (r) => r.number)}</select>` : esc(a.room)}</td>
+        <td><button class="link name" data-open="${a.id}">${icon(a.category_id)}<span>${esc(a.name)}</span></button></td>
+        <td>${tag(a.inventory_no)}</td>
+        <td>${admin ? `<select data-move="${a.id}" aria-label="Кабинет">${opts(ref.rooms, a.room_id, (r) => r.number)}</select>` : esc(a.room)}</td>
         <td>${esc(a.teacher || "—")}</td>
-        <td>${money(a.cost)}</td>
-        <td>${admin ? `<select class="st ${a.status.replace(/ /g, "-")}" data-status="${a.id}">${sopts(STATUSES, a.status)}</select>` : esc(a.status)}</td>
-        <td><div class="actions"><button data-hist="${a.id}">История</button><button data-label="${a.id}">Этикетка</button>
-          ${admin ? `<button data-edit="${a.id}">Изменить</button><button class="danger" data-del="${a.id}">Удалить</button>` : ""}</div></td></tr>`).join("")}</tbody></table></div>
-      ${rows.length ? "" : '<p class="hint">Ничего не найдено.</p>'}
-      <div class="pager"><button id="prev" ${page === 1 ? "disabled" : ""}>Назад</button>
-        <span>Страница ${page} из ${pages} · всего ${res.total}</span>
-        <button id="next" ${page >= pages ? "disabled" : ""}>Вперёд</button></div>`;
-  }
-
+        ${showCost ? `<td class="num">${money(a.cost)}</td>` : ""}
+        <td>${admin ? `<select data-status="${a.id}" aria-label="Статус">${sopts(STATUSES, a.status)}</select>` : chip(a.status)}</td>
+        <td><div class="actions">${admin ? `<button data-edit="${a.id}">Изменить</button><button data-label="${a.id}">Этикетка</button><button class="danger" data-del="${a.id}">Удалить</button>` : `<button data-report="${a.id}">Сообщить о поломке</button>`}</div></td></tr>`).join("")}</tbody></table></div>`
+      : '<div class="empty"><p>Ничего не найдено. Измените запрос или сбросьте фильтры.</p><button id="reset">Сбросить фильтры</button></div>';
+    $("#list").insertAdjacentHTML("beforeend", `<div class="pager"><button id="prev" ${s.page === 1 ? "disabled" : ""}>Назад</button><span>Страница ${s.page} из ${pages} · всего ${res.total}</span><button id="next" ${s.page >= pages ? "disabled" : ""}>Вперёд</button></div>`);
+  };
   let timer;
-  $("#q").oninput = () => { clearTimeout(timer); timer = setTimeout(() => { page = 1; load(); }, 250); };
-  $("#cat").onchange = $("#st").onchange = () => { page = 1; load(); };
+  $("#q").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { s.q = e.target.value; s.page = 1; load(); }, 250); };
+  $("#cat").onchange = (e) => { s.cat = e.target.value; s.page = 1; load(); };
+  $("#room").onchange = (e) => { s.room = e.target.value; s.page = 1; load(); };
+  $("#st").onchange = (e) => { s.st = e.target.value; s.page = 1; load(); };
   if (admin) $("#add").onclick = async () => {
     const v = await ask("Добавить имущество", assetFields(true));
     if (v) { await api("/assets", "POST", v); toast("Добавлено"); load(); }
@@ -283,16 +367,18 @@ async function pageAssets() {
     }
   };
   list.onclick = async (e) => {
-    const t = e.target;
-    if (t.id === "prev") { page--; load(); }
-    if (t.id === "next") { page++; load(); }
-    if (t.dataset.label) printLabel(rows.find((x) => x.id == t.dataset.label));
-    if (t.dataset.hist) {
-      const h = await api(`/assets/${t.dataset.hist}/history`);
-      info("История перемещений", `<ul class="plain">${h.map((x) => `<li>${esc(x.date)} — ${esc(x.reason)}, кабинет ${esc(x.room)}</li>`).join("")}</ul>`);
-    }
+    const t = e.target.closest("button");
+    if (!t) return;
+    const row = (id) => rows.find((x) => x.id == id);
+    if (t.dataset.sort) { s.dir = s.sort === t.dataset.sort && s.dir === "asc" ? "desc" : "asc"; s.sort = t.dataset.sort; load(); }
+    if (t.id === "prev") { s.page--; load(); }
+    if (t.id === "next") { s.page++; load(); }
+    if (t.id === "reset") { Object.assign(s, { q: "", cat: "", room: "", st: "", page: 1 }); $("#q").value = $("#cat").value = $("#room").value = $("#st").value = ""; load(); }
+    if (t.dataset.open) openAsset(row(t.dataset.open));
+    if (t.dataset.report) reportFault(row(t.dataset.report));
+    if (t.dataset.label) printLabel(row(t.dataset.label));
     if (t.dataset.edit) {
-      const a = rows.find((x) => x.id == t.dataset.edit);
+      const a = row(t.dataset.edit);
       const v = await ask("Изменить имущество", assetFields(false), a);
       if (v) { await api(`/assets/${a.id}`, "PUT", v); toast("Сохранено"); load(); }
     }
@@ -303,7 +389,7 @@ async function pageAssets() {
   load();
 }
 
-const teacherOpts = () => [{ v: "", t: "Не назначен" }, ...ref.teachers.map((t) => ({ v: t.id, t: t.name }))];
+// ===== кабинеты =====
 const roomFields = () => [
   { name: "number", label: "Номер", req: 1 },
   { name: "name", label: "Название", req: 1 },
@@ -313,30 +399,31 @@ const roomFields = () => [
 ];
 
 async function pageRooms() {
-  const [rooms, assets] = await Promise.all([api("/rooms"), api("/assets?limit=1000")]);
-  ref.rooms = rooms;
-  main.innerHTML = `<h2>Кабинеты</h2><div class="toolbar"><button class="primary" id="add">+ Добавить кабинет</button></div>
-    <div class="grid">${rooms.map((r) => `<section class="card">
-      <h3>${esc(r.number)} <small>${esc(r.name)}</small></h3>
-      <p class="hint">${esc(r.building)}, этаж ${r.floor}</p>
+  await refreshRef();
+  const admin = user?.role === "admin", by = {};
+  ref.rooms.forEach((r) => (by[r.building || "Без корпуса"] ||= []).push(r));
+  main.innerHTML = `<h1>Кабинеты</h1><p class="sub">Выберите кабинет, чтобы увидеть всё, что в нём находится.</p>
+    ${admin ? '<div class="toolbar"><button class="primary" id="add">+ Добавить кабинет</button></div>' : ""}
+    ${Object.entries(by).map(([b, list]) => `<section class="building"><h2>${esc(b)}</h2><div class="grid">${list.map((r) => `<article class="card">
+      <div class="room-no">${esc(r.number)}</div><h3>${esc(r.name)}</h3><p class="hint">этаж ${r.floor}</p>
       <p>Ответственный: <b>${esc(r.teacher || "не назначен")}</b></p>
-      <p><b>${r.assets}</b> ед. · ${money(r.total)} сом</p>
-      <div class="icons">${assets.rows.filter((a) => a.room_id === r.id).slice(0, 8).map((a) => `<img class="mini" src="/img/cat-${a.category_id}.svg" title="${esc(a.name)}" alt="">`).join("")}</div>
-      <div class="actions"><button data-edit="${r.id}">Изменить</button><button class="danger" data-del="${r.id}">Удалить</button></div></section>`).join("")}</div>`;
-  $("#add").onclick = async () => {
+      <p><b>${r.assets}</b> ед.${r.total != null ? ` · ${money(r.total)} сом` : ""}</p>
+      <div class="actions"><a class="btn" href="#/assets?room=${r.id}">Показать имущество</a>${admin ? `<button data-edit="${r.id}">Изменить</button><button class="danger" data-del="${r.id}">Удалить</button>` : ""}</div></article>`).join("")}</div></section>`).join("")}`;
+  if (admin) $("#add").onclick = async () => {
     const v = await ask("Добавить кабинет", roomFields(), { building: "Корпус А", floor: 1 });
-    if (v) { await api("/rooms", "POST", v); toast("Добавлено"); showApp(); }
+    if (v) { await api("/rooms", "POST", v); toast("Добавлено"); pageRooms(); }
   };
-  main.querySelector(".grid").onclick = async (e) => {
+  main.onclick = async (e) => {
     const id = e.target.dataset.edit || e.target.dataset.del;
     if (!id) return;
     if (e.target.dataset.edit) {
-      const v = await ask("Изменить кабинет", roomFields(), rooms.find((r) => r.id == id));
-      if (v) { await api(`/rooms/${id}`, "PUT", v); toast("Сохранено"); showApp(); }
-    } else if (confirm("Удалить кабинет?")) { await api(`/rooms/${id}`, "DELETE"); toast("Удалено"); showApp(); }
+      const v = await ask("Изменить кабинет", roomFields(), ref.rooms.find((r) => r.id == id));
+      if (v) { await api(`/rooms/${id}`, "PUT", v); toast("Сохранено"); pageRooms(); }
+    } else if (confirm("Удалить кабинет?")) { await api(`/rooms/${id}`, "DELETE"); toast("Удалено"); pageRooms(); }
   };
 }
 
+// ===== преподаватели =====
 const teacherFields = [
   { name: "name", label: "ФИО", req: 1 },
   { name: "subject", label: "Предмет" },
@@ -344,20 +431,22 @@ const teacherFields = [
 ];
 
 async function pageTeachers() {
-  const teachers = await api("/teachers");
-  ref.teachers = teachers;
-  main.innerHTML = `<h2>Преподаватели и ответственные</h2><div class="toolbar"><button class="primary" id="add">+ Добавить</button></div>
-    <div class="grid">${teachers.map((t) => `<section class="card">
+  await refreshRef();
+  const admin = user?.role === "admin", teachers = ref.teachers;
+  main.innerHTML = `<h1>Преподаватели и ответственные</h1><p class="sub">Кто отвечает за кабинеты и оборудование. Телефоны видны после входа.</p>
+    ${admin ? '<div class="toolbar"><button class="primary" id="add">+ Добавить</button></div>' : ""}
+    <div class="grid">${teachers.map((t) => `<article class="card">
       <div class="avatar" style="background:${COLORS[t.id % 6]}">${esc(t.name.slice(0, 1))}</div>
-      <h3>${esc(t.name)}</h3><p class="hint">${esc(t.subject)} · ${esc(t.phone)}</p>
+      <h3>${esc(t.name)}</h3><p class="hint">${esc(t.subject)}${t.phone ? " · " + esc(t.phone) : ""}</p>
+      ${t.phone ? "" : '<p class="hint"><button class="link" data-act="login" style="color:var(--brand)">Войдите</button>, чтобы увидеть телефон</p>'}
       <p>Кабинеты: ${esc(t.rooms || "—")}</p>
-      <p><b>${t.assets}</b> ед. на сумму ${money(t.total)} сом</p>
-      <div class="actions"><button data-edit="${t.id}">Изменить</button><button class="danger" data-del="${t.id}">Удалить</button></div></section>`).join("")}</div>`;
-  $("#add").onclick = async () => {
+      <p><b>${t.assets}</b> ед.${t.total != null ? ` на сумму ${money(t.total)} сом` : ""}</p>
+      ${admin ? `<div class="actions"><button data-edit="${t.id}">Изменить</button><button class="danger" data-del="${t.id}">Удалить</button></div>` : ""}</article>`).join("")}</div>`;
+  if (admin) $("#add").onclick = async () => {
     const v = await ask("Добавить преподавателя", teacherFields);
     if (v) { await api("/teachers", "POST", v); toast("Добавлено"); pageTeachers(); }
   };
-  main.querySelector(".grid").onclick = async (e) => {
+  main.onclick = async (e) => {
     const id = e.target.dataset.edit || e.target.dataset.del;
     if (!id) return;
     if (e.target.dataset.edit) {
@@ -369,31 +458,53 @@ async function pageTeachers() {
   };
 }
 
+// ===== ремонт =====
+const repairTable = (list, staff, withAuthor) => `<div class="scroll"><table>
+  <thead><tr><th>Дата</th><th>Имущество</th><th>Кабинет</th><th>Проблема</th><th>Срочность</th><th>Статус</th>${withAuthor ? "<th>Автор</th>" : ""}</tr></thead>
+  <tbody>${list.map((r) => `<tr><td>${esc(r.date)}</td>
+    <td><button class="link name" data-asset="${r.asset_id}">${tag(r.inventory_no)}<span>${esc(r.asset)}</span></button></td>
+    <td>${esc(r.room)}</td><td>${esc(r.description)}</td><td>${chip(r.priority)}</td>
+    <td>${staff ? `<select data-id="${r.id}" aria-label="Статус заявки">${sopts(REPAIR, r.status)}</select>` : chip(r.status)}</td>
+    ${withAuthor ? `<td>${esc(r.created_by || "—")}</td>` : ""}</tr>`).join("")}</tbody></table></div>`;
+
 async function pageRepairs() {
-  const canManage = user.role !== "teacher";
-  const canCreate = user.role !== "technician";
-  const repairs = await api("/repairs");
-  main.innerHTML = `<h2>Ремонт</h2>${canCreate ? '<div class="toolbar"><button class="primary" id="add">+ Сообщить о неисправности</button></div>' : ""}
-    <div class="scroll"><table><thead><tr><th>Дата</th><th>Имущество</th><th>Кабинет</th><th>Проблема</th><th>Приоритет</th><th>Статус</th></tr></thead>
-    <tbody>${repairs.map((r) => `<tr><td>${esc(r.date)}</td><td>${esc(r.asset)}<br><small class="hint">${esc(r.inventory_no)}</small></td><td>${esc(r.room)}</td>
-      <td>${esc(r.description)}</td><td>${esc(r.priority)}</td>
-      <td>${canManage ? `<select data-id="${r.id}">${sopts(REPAIR, r.status)}</select>` : esc(r.status)}</td></tr>`).join("")}</tbody></table></div>
-    ${repairs.length ? "" : '<p class="hint">Заявок пока нет.</p>'}`;
-  main.querySelector("tbody").onchange = async (e) => {
+  const staff = ["admin", "technician"].includes(user?.role);
+  let mine = false, all = [], fst = "";
+  main.innerHTML = `<h1>Ремонт</h1><p class="sub">Очередь заявок открыта для всех. Имена авторов видят только сотрудники. Отправить заявку может любой вошедший пользователь.</p>
+    <div class="toolbar"><button class="primary" data-act="report">+ Сообщить о неисправности</button>
+      ${user ? '<div class="seg-btn"><button data-m="0" aria-pressed="true">Все заявки</button><button data-m="1" aria-pressed="false">Мои заявки</button></div>' : ""}
+      <select id="fst" aria-label="Статус"><option value="">Любой статус</option>${sopts(REPAIR)}</select></div><div id="list"></div>`;
+  const draw = () => {
+    const list = all.filter((r) => !fst || r.status === fst);
+    $("#list").innerHTML = list.length ? repairTable(list, staff, staff) : '<div class="empty">Заявок нет.</div>';
+  };
+  const load = async () => { all = await api("/repairs" + (mine ? "?mine=1" : "")); draw(); };
+  $("#fst").onchange = (e) => { fst = e.target.value; draw(); };
+  main.onclick = (e) => {
+    const m = e.target.closest("[data-m]"), a = e.target.closest("[data-asset]");
+    if (m) { mine = m.dataset.m === "1"; document.querySelectorAll("[data-m]").forEach((b) => b.setAttribute("aria-pressed", b === m)); load(); }
+    if (a) openAssetById(a.dataset.asset);
+  };
+  main.onchange = async (e) => {
+    if (!e.target.dataset.id) return;
     await api(`/repairs/${e.target.dataset.id}/status`, "PATCH", { status: e.target.value });
-    toast("Статус обновлён"); pageRepairs();
+    toast("Статус обновлён"); load();
   };
-  if (canCreate) $("#add").onclick = async () => {
-    const { rows } = await api("/assets?limit=1000");
-    const v = await ask("Заявка на ремонт", [
-      { name: "asset_id", label: "Имущество", options: rows.map((a) => ({ v: a.id, t: `${a.inventory_no} — ${a.name}` })) },
-      { name: "description", label: "Что случилось?", req: 1 },
-      { name: "priority", label: "Приоритет", options: ["низкий", "средний", "высокий"].map((p) => ({ v: p, t: p })) },
-    ], { priority: "средний" });
-    if (v) { await api("/repairs", "POST", v); toast("Заявка отправлена"); pageRepairs(); }
-  };
+  load();
 }
 
+// ===== профиль =====
+async function pageProfile() {
+  const list = await api("/repairs?mine=1");
+  main.innerHTML = `<h1>Профиль</h1>
+    <section class="card" style="max-width:520px"><h3>${esc(user.name)}</h3><p class="hint">${ROLE[user.role]}</p>
+      <div class="actions"><button data-act="pwd">Сменить пароль</button><button data-act="logout">Выйти</button></div></section>
+    <div class="sec-h"><h2>Мои заявки</h2></div>
+    ${list.length ? repairTable(list, false, false) : '<div class="empty"><p>Вы ещё не отправляли заявок.</p><button class="primary" data-act="report">Сообщить о неисправности</button></div>'}`;
+  main.onclick = (e) => { const a = e.target.closest("[data-asset]"); if (a) openAssetById(a.dataset.asset); };
+}
+
+// ===== отчёты =====
 async function pageReports() {
   main.innerHTML = `<h2>Отчёты</h2><div class="toolbar">
     <select id="room"><option value="">Все кабинеты</option>${opts(ref.rooms, "", (r) => r.number)}</select>
@@ -421,6 +532,7 @@ async function pageReports() {
   load();
 }
 
+// ===== журнал действий =====
 async function pageLog() {
   const log = await api("/log");
   main.innerHTML = `<h2>Журнал действий</h2><div class="scroll"><table><thead><tr><th>Время</th><th>Пользователь</th><th>Действие</th><th>Подробности</th></tr></thead>
@@ -428,6 +540,7 @@ async function pageLog() {
     ${log.length ? "" : '<p class="hint">Записей пока нет.</p>'}`;
 }
 
+// ===== печать =====
 function printPage(title, body, delay = 300) {
   const w = window.open("", "_blank");
   if (!w) return toast("Разрешите всплывающие окна для печати", true);
@@ -439,6 +552,7 @@ function printPage(title, body, delay = 300) {
 }
 
 function printLabel(a) {
+  // QR-код рисуется библиотекой с cdnjs (нужен интернет); без неё напечатается только текст
   const code = JSON.stringify(a.inventory_no).replace(/</g, "\\u003c");
   printPage("Этикетка " + a.inventory_no, `<div style="border:2px solid #000;padding:12px;width:300px;text-align:center">
     <div id="qr" style="display:flex;justify-content:center"></div>
@@ -447,6 +561,7 @@ function printLabel(a) {
     <script>try { new QRCode(document.getElementById("qr"), { text: ${code}, width: 120, height: 120 }); } catch (e) {}<\/script>`, 1500);
 }
 
+// ===== инвентаризация =====
 const RESULTS = ["не проверено", "найдено", "не найдено", "повреждено"];
 
 async function pageInventory() {
@@ -486,6 +601,7 @@ async function openCheck(id) {
   }
 }
 
+// ===== списание =====
 async function pageWriteoffs() {
   const list = await api("/writeoffs");
   main.innerHTML = `<h2>Списание</h2><p class="hint">Чтобы списать имущество, выберите статус «списано» на странице «Имущество».</p>
@@ -502,6 +618,7 @@ async function pageWriteoffs() {
   };
 }
 
+// ===== пользователи =====
 async function pageUsers() {
   const users = await api("/users");
   const fields = (isNew) => [
@@ -529,19 +646,10 @@ async function pageUsers() {
   };
 }
 
+// ===== старт =====
 (async () => {
-    try {
-        user = await api("/me");
-
-        if (!user || !user.role) {
-            showLogin();
-            return;
-        }
-
-        await showApp();
-
-    } catch (error) {
-        showLogin();
-        console.log("Пользователь не авторизован");
-    }
+  try { user = await api("/me"); } catch { user = null; }
+  try { await refreshRef(); } catch {}
+  renderChrome();
+  route();
 })();

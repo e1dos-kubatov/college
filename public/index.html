@@ -4,31 +4,29 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Учёт имущества колледжа</title>
+  <meta name="description" content="Каталог оборудования и мебели колледжа: найдите вещь по названию или инвентарному номеру, узнайте кабинет и ответственного, сообщите о поломке.">
+  <link rel="icon" href="/img/logo.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Unbounded:wght@500;600&display=swap">
   <link rel="stylesheet" href="/css/style.css">
 </head>
 <body>
-  <div id="login" class="login-page" hidden>
-    <div class="login-art"><img src="/img/hero.svg" alt="Здание колледжа"></div>
-    <form id="loginForm">
-      <h1>Учёт имущества колледжа</h1>
-      <p class="hint">Войдите, чтобы работать с кабинетами и оборудованием</p>
-      <label>Логин <input name="login" autocomplete="username" required></label>
-      <label>Пароль <input name="password" type="password" autocomplete="current-password" required></label>
-      <p class="error" id="loginError"></p>
-      <button class="primary">Войти</button>
-      <p class="hint">Тест: Асема / Асема321</p>
-    </form>
-  </div>
-
-  <div id="app" class="app" hidden>
-    <aside>
-      <div class="brand"><img src="/img/cat-1.svg" alt="">Учёт имущества<small>колледж</small></div>
-      <nav id="nav"></nav>
-      <div class="who" id="who"></div>
-    </aside>
-    <main id="main"></main>
-  </div>
-  <div id="toast"></div>
+  <a class="skip" href="#main">К содержимому</a>
+  <header class="top">
+    <div class="top-in">
+      <a class="logo" href="#/"><img src="/img/logo.svg" alt="">Учёт имущества</a>
+      <nav id="nav" aria-label="Разделы сайта"></nav>
+      <div class="top-actions">
+        <button class="icon" data-act="theme" aria-label="Сменить тему оформления" title="Светлая / тёмная тема">◐</button>
+        <div id="authBox" class="auth-box"></div>
+        <button class="icon burger" data-act="burger" aria-label="Меню">☰</button>
+      </div>
+    </div>
+  </header>
+  <main id="main" tabindex="-1"></main>
+  <footer class="foot"><div>Учёт имущества колледжа. Просматривать каталог может любой посетитель, действия доступны после входа.</div></footer>
+  <div id="toast" role="status" aria-live="polite"></div>
   <script src="/js/app.js"></script>
 </body>
 </html>
